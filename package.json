@@ -2,7 +2,7 @@
   "name": "mcp-pulse",
   "displayName": "MCP Pulse — Universal MCP Configurator, Health & Token Inspector",
   "description": "100% local, privacy-first, ultra-low-memory (< 15 MB RAM) universal MCP server configurator, ephemeral JSON-RPC health prober, and per-tool token overhead inspector across Codex, Claude Code, Gemini CLI, VS Code, and Cursor.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": "bensmida",
   "license": "MIT",
   "repository": {

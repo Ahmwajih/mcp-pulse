@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="media/icon.png" alt="MCP Pulse" width="96" height="96" />
+  <img src="https://raw.githubusercontent.com/Ahmwajih/mcp-pulse/main/media/icon.png" alt="MCP Pulse" width="96" height="96" />
 
   <h1>MCP Pulse</h1>
 
@@ -26,11 +26,11 @@ If you use Model Context Protocol (MCP) servers across more than one AI coding t
 
 ### Health Monitoring, Per-Tool Token Inspection & Multi-Client Sync
 
-![MCP Pulse Dashboard — Health, Per-Tool Token Inspector & Sync](media/dashboard-preview.png)
+![MCP Pulse Dashboard — Health, Per-Tool Token Inspector & Sync](https://raw.githubusercontent.com/Ahmwajih/mcp-pulse/main/media/dashboard-preview.png)
 
 ### Add Servers in Seconds with 15 Built-In Presets
 
-![MCP Pulse Wizard — 15 Built-In Presets & Multi-Client Setup](media/wizard-preview.png)
+![MCP Pulse Wizard — 15 Built-In Presets & Multi-Client Setup](https://raw.githubusercontent.com/Ahmwajih/mcp-pulse/main/media/wizard-preview.png)
 
 ---
 
