@@ -1,0 +1,127 @@
+{
+  "name": "mcp-pulse",
+  "displayName": "MCP Pulse — Universal MCP Configurator, Health & Token Inspector",
+  "description": "100% local, privacy-first, ultra-low-memory (< 15 MB RAM) universal MCP server configurator, ephemeral JSON-RPC health prober, and per-tool token overhead inspector across Codex, Claude Code, Gemini CLI, VS Code, and Cursor.",
+  "version": "1.0.0",
+  "publisher": "bensmida",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ahmwajih/mcp-pulse.git"
+  },
+  "icon": "media/icon.png",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Other",
+    "Debuggers",
+    "Machine Learning"
+  ],
+  "keywords": [
+    "mcp",
+    "model context protocol",
+    "claude code",
+    "codex",
+    "gemini cli",
+    "cursor",
+    "token inspector",
+    "json-rpc",
+    "local",
+    "privacy"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Workspace MCP configuration probing is restricted in untrusted workspaces to prevent untrusted command execution."
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mcp-pulse-bar",
+          "title": "MCP Pulse",
+          "icon": "media/activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "mcp-pulse-bar": [
+        {
+          "type": "webview",
+          "id": "mcp-pulse.dashboard",
+          "name": "MCP Servers & Config"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "mcp-pulse.probeAll",
+        "title": "MCP Pulse: Probe All Servers",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "mcp-pulse.addServer",
+        "title": "MCP Pulse: Add / Configure MCP Server",
+        "icon": "$(add)"
+      },
+      {
+        "command": "mcp-pulse.openDashboard",
+        "title": "MCP Pulse: Open Manager",
+        "icon": "$(plug)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "mcp-pulse.addServer",
+          "when": "view == mcp-pulse.dashboard",
+          "group": "navigation@1"
+        },
+        {
+          "command": "mcp-pulse.probeAll",
+          "when": "view == mcp-pulse.dashboard",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "MCP Pulse",
+      "properties": {
+        "mcpPulse.probeTimeoutMs": {
+          "type": "number",
+          "default": 5000,
+          "minimum": 500,
+          "maximum": 60000,
+          "description": "Maximum duration in milliseconds for an ephemeral MCP handshake and tools/list probe before timing out."
+        },
+        "mcpPulse.schemaTokenWarning": {
+          "type": "number",
+          "default": 4000,
+          "minimum": 250,
+          "description": "Per-server schema token threshold above which MCP Pulse highlights high context-window overhead warnings."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/vscode": "^1.95.0",
+    "@vscode/vsce": "^3.2.1",
+    "typescript": "^5.7.2"
+  }
+}
