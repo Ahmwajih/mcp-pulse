@@ -21,6 +21,8 @@ export interface InspectedMcpTool {
   name: string;
   description: string;
   tokens: number;
+  sharePct: number;
+  isTopHog?: boolean;
   enabled: boolean;
   readOnlyHint?: boolean;
 }
@@ -37,6 +39,7 @@ export interface ServerProbeResult {
   rawTools: RawMcpTool[];
   totalTokens: number;
   activeTokens: number;
+  top3SharePct: number;
   activeToolCount: number;
   totalToolCount: number;
   errorMessage?: string;
@@ -73,13 +76,14 @@ export function buildInspectedTools(
   tools: InspectedMcpTool[];
   totalTokens: number;
   activeTokens: number;
+  top3SharePct: number;
   activeToolCount: number;
 } {
   let totalTokens = 0;
   let activeTokens = 0;
   let activeToolCount = 0;
 
-  const tools: InspectedMcpTool[] = rawTools.map((raw) => {
+  const prelim = rawTools.map((raw) => {
     const tokens = calculateToolSchemaTokens(raw);
     totalTokens += tokens;
     const enabled =
@@ -103,10 +107,29 @@ export function buildInspectedTools(
     };
   });
 
+  // Identify Top 3 token hogs when server has >= 4 tools (or top 1 when >= 2 tools)
+  const sortedByTokens = [...prelim].sort((a, b) => b.tokens - a.tokens);
+  const hogCount = prelim.length >= 4 ? 3 : prelim.length >= 2 ? 1 : 0;
+  const topHogNames = new Set(
+    sortedByTokens
+      .slice(0, hogCount)
+      .filter((t) => t.tokens >= 220)
+      .map((t) => t.name)
+  );
+  const top3Tokens = sortedByTokens.slice(0, Math.min(3, sortedByTokens.length)).reduce((s, t) => s + t.tokens, 0);
+  const top3SharePct = totalTokens > 0 ? Math.min(100, Math.round((top3Tokens / totalTokens) * 100)) : 0;
+
+  const tools: InspectedMcpTool[] = prelim.map((item) => ({
+    ...item,
+    sharePct: totalTokens > 0 ? Math.round((item.tokens / totalTokens) * 100) : 0,
+    isTopHog: topHogNames.has(item.name),
+  }));
+
   return {
     tools,
     totalTokens,
     activeTokens: server.disabled ? 0 : activeTokens,
+    top3SharePct,
     activeToolCount: server.disabled ? 0 : activeToolCount,
   };
 }
@@ -122,6 +145,7 @@ export function recomputeProbeMetrics(
     tools: computed.tools,
     totalTokens: computed.totalTokens,
     activeTokens: computed.activeTokens,
+    top3SharePct: computed.top3SharePct,
     activeToolCount: computed.activeToolCount,
     totalToolCount: previous.rawTools.length,
   };
@@ -199,6 +223,7 @@ export class McpProber {
         rawTools: [],
         totalTokens: 0,
         activeTokens: 0,
+        top3SharePct: 0,
         activeToolCount: 0,
         totalToolCount: 0,
         probedAt: Date.now(),
@@ -533,6 +558,7 @@ export class McpProber {
         rawTools: outcome.rawTools,
         totalTokens: metrics.totalTokens,
         activeTokens: metrics.activeTokens,
+        top3SharePct: metrics.top3SharePct,
         activeToolCount: metrics.activeToolCount,
         totalToolCount: outcome.rawTools.length,
         probedAt: Date.now(),
@@ -549,6 +575,7 @@ export class McpProber {
         rawTools: [],
         totalTokens: 0,
         activeTokens: 0,
+        top3SharePct: 0,
         activeToolCount: 0,
         totalToolCount: 0,
         errorMessage: message,
@@ -690,6 +717,7 @@ export class McpProber {
         rawTools,
         totalTokens: metrics.totalTokens,
         activeTokens: metrics.activeTokens,
+        top3SharePct: metrics.top3SharePct,
         activeToolCount: metrics.activeToolCount,
         totalToolCount: rawTools.length,
         probedAt: Date.now(),
@@ -705,6 +733,7 @@ export class McpProber {
         rawTools: [],
         totalTokens: 0,
         activeTokens: 0,
+        top3SharePct: 0,
         activeToolCount: 0,
         totalToolCount: 0,
         errorMessage: err instanceof Error ? err.message : String(err),
@@ -854,6 +883,7 @@ export class McpProber {
       rawTools: [],
       totalTokens: 0,
       activeTokens: 0,
+      top3SharePct: 0,
       activeToolCount: 0,
       totalToolCount: 0,
       errorMessage,

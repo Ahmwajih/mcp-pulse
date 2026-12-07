@@ -2,7 +2,7 @@
   "name": "mcp-pulse",
   "displayName": "MCP Pulse — Universal MCP Configurator, Health & Token Inspector",
   "description": "100% local, privacy-first, ultra-low-memory (< 15 MB RAM) universal MCP server configurator, ephemeral JSON-RPC health prober, and per-tool token overhead inspector across Codex, Claude Code, Gemini CLI, VS Code, and Cursor.",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "publisher": "bensmida",
   "license": "MIT",
   "repository": {
@@ -77,6 +77,21 @@
         "command": "mcp-pulse.openDashboard",
         "title": "MCP Pulse: Open Manager",
         "icon": "$(plug)"
+      },
+      {
+        "command": "mcp-pulse.switchProfile",
+        "title": "MCP Pulse: Switch Context Profile",
+        "icon": "$(layers)"
+      },
+      {
+        "command": "mcp-pulse.exportBundle",
+        "title": "MCP Pulse: Export Sanitized Team Config",
+        "icon": "$(export)"
+      },
+      {
+        "command": "mcp-pulse.importBundle",
+        "title": "MCP Pulse: Import Team Config Bundle",
+        "icon": "$(import)"
       }
     ],
     "menus": {
@@ -108,6 +123,20 @@
           "default": 4000,
           "minimum": 250,
           "description": "Per-server schema token threshold above which MCP Pulse highlights high context-window overhead warnings."
+        },
+        "mcpPulse.contextWindowTokens": {
+          "type": "number",
+          "default": 200000,
+          "minimum": 8000,
+          "maximum": 2000000,
+          "description": "Target LLM context window size (in tokens) used to compute per-turn MCP tool schema percentage."
+        },
+        "mcpPulse.idleHeavyDays": {
+          "type": "number",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 90,
+          "description": "Days after which an enabled high-context MCP server triggers a gentle pause reminder."
         }
       }
     }
@@ -116,6 +145,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node test/runTests.js",
     "package": "vsce package"
   },
   "devDependencies": {

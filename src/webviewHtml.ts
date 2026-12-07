@@ -1,5 +1,6 @@
 import {
   ClientTargetDescriptor,
+  McpProfile,
   PathBinaryCheck,
   SECRET_MASK_SENTINEL,
   StandardRuntime,
@@ -8,13 +9,24 @@ import {
 import { ServerProbeResult } from './mcpProber';
 import { McpServerPreset } from './presets';
 
+export interface IdleServerNudge {
+  serverName: string;
+  activeTokens: number;
+  enabledDays: number;
+  reason: string;
+}
+
 export interface DashboardWebviewPayload {
   servers: UiSafeServer[];
   probes: Record<string, ServerProbeResult>;
   presets: readonly McpServerPreset[];
   targets: ClientTargetDescriptor[];
   runtimes: Record<StandardRuntime, PathBinaryCheck>;
+  profiles: McpProfile[];
+  activeProfileId: string | null;
+  idleNudges: IdleServerNudge[];
   schemaTokenWarning: number;
+  contextWindowTokens: number;
   probeTimeoutMs: number;
   isProbingAll: boolean;
   workspaceTrusted: boolean;
@@ -863,6 +875,145 @@ export function buildDashboardWebviewHtml(nonce: string): string {
       color: var(--color-text-secondary);
       max-width: 260px;
     }
+
+    /* v1.1.0: Context Budget Meter, Profiles Bar, Env Badges & Top Hogs */
+    .budget-block {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding-top: 8px;
+      border-top: 1px solid var(--color-border);
+    }
+
+    .budget-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--color-text-secondary);
+    }
+
+    .budget-svg {
+      width: 100%;
+      height: 6px;
+      border-radius: var(--radius-full);
+      overflow: hidden;
+      display: block;
+    }
+
+    .budget-track {
+      fill: var(--color-neutral);
+    }
+
+    .budget-fill-ok { fill: var(--color-success); }
+    .budget-fill-warn { fill: var(--color-warning); }
+    .budget-fill-high { fill: var(--color-error); }
+
+    .profiles-card {
+      background: var(--color-background-card);
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-container);
+      padding: 10px 12px;
+      box-shadow: var(--shadow-low);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .profiles-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .profile-chips {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .profile-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: var(--radius-full);
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--color-border-emphasized);
+      background: var(--color-background-surface);
+      color: var(--color-text-secondary);
+    }
+
+    .profile-chip:hover {
+      background: var(--color-overlay-hover);
+      color: var(--color-text-primary);
+    }
+
+    .profile-chip.active {
+      background: var(--color-accent);
+      color: var(--color-on-accent);
+      border-color: var(--color-accent);
+    }
+
+    .profile-del {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 2px;
+      opacity: 0.7;
+      cursor: pointer;
+    }
+
+    .profile-del:hover { opacity: 1; }
+
+    .profile-save-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .nudge-banner {
+      background: var(--color-background-yellow);
+      color: var(--color-text-yellow);
+      border-radius: var(--radius-element);
+      padding: 8px 10px;
+      font-size: var(--font-size-xs);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .nudge-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .badge-clickable {
+      cursor: pointer;
+    }
+
+    .badge-clickable:hover {
+      opacity: 0.85;
+    }
+
+    .hog-callout {
+      font-size: 11px;
+      color: var(--color-text-secondary);
+      background: var(--color-neutral);
+      padding: 5px 8px;
+      border-radius: var(--radius-inner);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
   </style>
 </head>
 <body>
@@ -879,7 +1030,11 @@ export function buildDashboardWebviewHtml(nonce: string): string {
         presets: [],
         targets: [],
         runtimes: {},
+        profiles: [],
+        activeProfileId: null,
+        idleNudges: [],
         schemaTokenWarning: 4000,
+        contextWindowTokens: 200000,
         probeTimeoutMs: 5000,
         isProbingAll: false,
         workspaceTrusted: true
@@ -902,8 +1057,11 @@ export function buildDashboardWebviewHtml(nonce: string): string {
         },
         expandedTools: {},      // serverName -> boolean
         toolSearch: {},         // serverName -> string
+        toolSort: {},           // serverName -> 'tokens' | 'alpha' (default 'tokens')
         expandedSync: {},       // serverName -> string[] (selected client ids)
-        confirmDelete: null     // serverName | null
+        confirmDelete: null,    // serverName | null
+        savingProfileOpen: false,
+        newProfileName: ''
       };
 
       const ICONS = {
@@ -917,7 +1075,9 @@ export function buildDashboardWebviewHtml(nonce: string): string {
         sync: '<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>',
         edit: '<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>',
         trash: '<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>',
-        close: '<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>'
+        close: '<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+        exportIcon: '<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>',
+        importIcon: '<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>'
       };
 
       function esc(str) {
@@ -1231,19 +1391,29 @@ export function buildDashboardWebviewHtml(nonce: string): string {
         if (toolsOpen) {
           const allTools = probe && Array.isArray(probe.tools) ? probe.tools : [];
           const query = (ui.toolSearch[srv.name] || '').toLowerCase().trim();
+          const sortMode = ui.toolSort[srv.name] || 'tokens';
+          const sortedTools = [...allTools].sort((a, b) =>
+            sortMode === 'tokens' ? (b.tokens - a.tokens) : a.name.localeCompare(b.name)
+          );
           const filteredTools = query
-            ? allTools.filter((t) => t.name.toLowerCase().includes(query) || (t.description || '').toLowerCase().includes(query))
-            : allTools;
+            ? sortedTools.filter((t) => t.name.toLowerCase().includes(query) || (t.description || '').toLowerCase().includes(query))
+            : sortedTools;
+
+          const topHogsCalloutHtml = (allTools.length >= 3 && probe && probe.top3SharePct > 0)
+            ? \`<div class="hog-callout tabular"><span>Top 3 tools account for <strong>\${probe.top3SharePct}%</strong> of \${esc(srv.name)}'s schema cost</span></div>\`
+            : '';
 
           toolsDrawerHtml = \`
             <div class="drawer">
               <div class="drawer-header">
                 <span class="field-label tabular">Tools (\${probe ? probe.activeToolCount : 0}/\${allTools.length} active • \${formatTok(activeTok)}/\${formatTok(totalTok)} tok)</span>
                 <div class="btn-row">
+                  <button type="button" class="btn-ghost" data-action="toggle-tool-sort" data-server="\${esc(srv.name)}" title="Sort by highest token hogs or A-Z">\${sortMode === 'tokens' ? 'Hogs ↓' : 'A–Z'}</button>
                   <button type="button" class="btn-ghost" data-action="tools-enable-all" data-server="\${esc(srv.name)}">All</button>
                   <button type="button" class="btn-ghost" data-action="tools-readonly" data-server="\${esc(srv.name)}">Read-Only</button>
                 </div>
               </div>
+              \${topHogsCalloutHtml}
               \${allTools.length > 5 ? \`
                 <input type="text" data-tool-search="\${esc(srv.name)}" value="\${esc(ui.toolSearch[srv.name] || '')}" placeholder="Filter tools by name or description..." />
               \` : ''}
@@ -1256,11 +1426,11 @@ export function buildDashboardWebviewHtml(nonce: string): string {
                       <div class="tool-left">
                         <input type="checkbox" data-action="toggle-tool" data-server="\${esc(srv.name)}" data-tool="\${esc(tool.name)}" \${tool.enabled ? 'checked' : ''} />
                         <div class="tool-info">
-                          <span class="tool-name">\${esc(tool.name)}\${tool.readOnlyHint ? ' <span class="badge">RO</span>' : ''}</span>
+                          <span class="tool-name">\${esc(tool.name)}\${tool.readOnlyHint ? ' <span class="badge">RO</span>' : ''}\${tool.isTopHog ? ' <span class="badge badge-warn">HOG</span>' : ''}</span>
                           \${tool.description ? \`<span class="tool-desc">\${esc(tool.description)}</span>\` : ''}
                         </div>
                       </div>
-                      <span class="tool-tok tabular">\${tool.tokens} tok</span>
+                      <span class="tool-tok tabular">\${tool.tokens} tok\${tool.sharePct ? ' (' + tool.sharePct + '%)' : ''}</span>
                     </label>
                   \`).join('')}
                 </div>
@@ -1278,6 +1448,17 @@ export function buildDashboardWebviewHtml(nonce: string): string {
           <button type="button" class="btn-ghost" data-action="ask-delete" data-server="\${esc(srv.name)}" title="Delete server">\${ICONS.trash}</button>
         \`;
 
+        const eh = srv.envHealth;
+        let envBadgeHtml = '';
+        if (eh && eh.status === 'missing' && eh.missingKeys && eh.missingKeys.length > 0) {
+          const missLabel = eh.missingKeys.length === 1
+            ? ('Missing ' + eh.missingKeys[0])
+            : ('Missing ' + eh.missingKeys.length + ' env vars');
+          envBadgeHtml = \`<span class="badge badge-error badge-clickable" data-action="edit-server" data-server="\${esc(srv.name)}" title="Missing: \${esc(eh.missingKeys.join(', '))} — click to configure">\${esc(missLabel)}</span>\`;
+        } else if (eh && eh.status === 'ok' && eh.requiredCount > 0) {
+          envBadgeHtml = \`<span class="badge badge-green" title="All required environment variables configured">\${eh.configuredCount}/\${eh.requiredCount} env set</span>\`;
+        }
+
         return \`
           <article class="server-card \${srv.disabled ? 'is-disabled' : ''}">
             <div class="card-top">
@@ -1286,6 +1467,7 @@ export function buildDashboardWebviewHtml(nonce: string): string {
                 <span class="server-name">\${esc(srv.name)}</span>
                 <span class="badge mono">\${esc(srv.transport)}</span>
                 <span class="badge \${statusBadgeClass}">\${esc(statusBadgeLabel)}</span>
+                \${envBadgeHtml}
                 \${highTokenWarn ? \`<span class="badge badge-warn" title="Exceeds schemaTokenWarning (\${appState.schemaTokenWarning} tok)">High Context</span>\` : ''}
               </div>
               <label class="switch-toggle" title="\${srv.disabled ? 'Enable ' + esc(srv.name) : 'Disable ' + esc(srv.name) + ' to save tokens'}">
@@ -1336,6 +1518,11 @@ export function buildDashboardWebviewHtml(nonce: string): string {
 
         const totals = computeTotals();
         const savedTokens = Math.max(0, totals.unfilteredTokens - totals.activeTokens);
+        const ctxWindow = Math.max(8000, Number(appState.contextWindowTokens || 200000));
+        const rawPct = (totals.activeTokens / ctxWindow) * 100;
+        const pctLabel = rawPct === 0 ? '0%' : (rawPct < 0.1 ? '<0.1%' : rawPct.toFixed(1) + '%');
+        const barWidth = Math.min(100, Math.max(totals.activeTokens > 0 ? 1.5 : 0, Number(rawPct.toFixed(2))));
+        const barFillClass = rawPct >= 12 ? 'budget-fill-high' : rawPct >= 5 ? 'budget-fill-warn' : 'budget-fill-ok';
 
         const runtimeEntries = Object.entries(appState.runtimes || {});
         const runtimePillsHtml = runtimeEntries.map(([bin, info]) => \`
@@ -1344,17 +1531,58 @@ export function buildDashboardWebviewHtml(nonce: string): string {
           </span>
         \`).join('');
 
+        const allEnabledNow = appState.servers.length > 0 && totals.activeServers === appState.servers.length;
+        const noneEnabledNow = appState.servers.length > 0 && totals.activeServers === 0;
+        const activeProf = appState.activeProfileId;
+
+        const profilesHtml = appState.servers.length > 0 ? \`
+          <section class="profiles-card">
+            <div class="profiles-top">
+              <span class="kpi-label">Context Profiles (1-Click Mode)</span>
+              <button type="button" class="btn-ghost" data-action="toggle-save-profile">\${ui.savingProfileOpen ? 'Cancel' : '+ Save Current'}</button>
+            </div>
+            <div class="profile-chips">
+              <button type="button" class="profile-chip \${activeProf === '__all__' || (!activeProf && allEnabledNow) ? 'active' : ''}" data-action="apply-profile" data-profile="__all__">All Active</button>
+              <button type="button" class="profile-chip \${activeProf === '__minimal__' || (!activeProf && noneEnabledNow) ? 'active' : ''}" data-action="apply-profile" data-profile="__minimal__">Minimal (0 MCP)</button>
+              \${(appState.profiles || []).map((p) => \`
+                <button type="button" class="profile-chip \${activeProf === p.id ? 'active' : ''}" data-action="apply-profile" data-profile="\${esc(p.id)}" title="\${esc((p.enabledServers || []).join(', ') || '0 servers')}">
+                  <span>\${esc(p.name)} (\${(p.enabledServers || []).length})</span>
+                  <span class="profile-del" data-action="delete-profile" data-profile="\${esc(p.id)}" title="Delete profile">×</span>
+                </button>
+              \`).join('')}
+            </div>
+            \${ui.savingProfileOpen ? \`
+              <div class="profile-save-row">
+                <input type="text" data-field="newProfileName" value="\${esc(ui.newProfileName)}" placeholder="Profile name (e.g. Frontend, Backend/Ops)" />
+                <button type="button" class="btn-primary" data-action="submit-save-profile">Save</button>
+              </div>
+            \` : ''}
+          </section>
+        \` : '';
+
+        const nudgesHtml = (appState.idleNudges || []).map((nudge) => \`
+          <div class="nudge-banner">
+            <span><strong>\${esc(nudge.serverName)}</strong>: \${esc(nudge.reason)}</span>
+            <div class="nudge-actions">
+              <button type="button" class="btn-secondary" data-action="pause-nudge-server" data-server="\${esc(nudge.serverName)}">Pause</button>
+              <button type="button" class="btn-ghost" data-action="dismiss-nudge" data-server="\${esc(nudge.serverName)}" title="Dismiss reminder">×</button>
+            </div>
+          </div>
+        \`).join('');
+
         root.innerHTML = \`
           <header class="top-bar">
             <span class="brand-title">MCP Pulse</span>
             <div class="btn-row">
+              <button type="button" class="btn-ghost" data-action="import-bundle" title="Import shareable team MCP bundle">\${ICONS.importIcon}<span>Import</span></button>
+              <button type="button" class="btn-ghost" data-action="export-bundle" title="Export sanitized team MCP bundle (secrets stripped)">\${ICONS.exportIcon}<span>Export</span></button>
               <button type="button" class="btn-secondary" data-action="probe-all" \${appState.isProbingAll ? 'disabled' : ''}>
                 \${appState.isProbingAll ? ICONS.refreshSpin : ICONS.refresh}
-                <span>\${appState.isProbingAll ? 'Probing' : 'Probe All'}</span>
+                <span>\${appState.isProbingAll ? 'Probing' : 'Probe'}</span>
               </button>
               <button type="button" class="btn-primary" data-action="open-wizard">
                 \${ICONS.plus}
-                <span>Add MCP</span>
+                <span>Add</span>
               </button>
             </div>
           </header>
@@ -1372,10 +1600,23 @@ export function buildDashboardWebviewHtml(nonce: string): string {
                 <span class="kpi-sub">\${savedTokens > 0 ? ('Saved ' + formatTok(savedTokens) + ' tok via filters') : 'Exact tool schema cost'}</span>
               </div>
             </div>
+            <div class="budget-block">
+              <div class="budget-header">
+                <span>Prompt Context Share</span>
+                <span><strong>\${pctLabel}</strong> of \${formatTok(ctxWindow)} window (\${formatTok(totals.activeTokens)} tok/msg)</span>
+              </div>
+              <svg class="budget-svg" viewBox="0 0 100 4" preserveAspectRatio="none">
+                <rect class="budget-track" x="0" y="0" width="100" height="4" rx="2" />
+                <rect class="\${barFillClass}" x="0" y="0" width="\${barWidth}" height="4" rx="2" />
+              </svg>
+            </div>
             <div class="runtime-bar">
               \${runtimePillsHtml}
             </div>
           </section>
+
+          \${profilesHtml}
+          \${nudgesHtml}
 
           \${!appState.workspaceTrusted ? \`
             <div class="banner banner-warn">
@@ -1436,6 +1677,39 @@ export function buildDashboardWebviewHtml(nonce: string): string {
 
         if (action === 'open-wizard') {
           openNewWizard();
+        } else if (action === 'export-bundle') {
+          vscode.postMessage({ type: 'exportBundle' });
+        } else if (action === 'import-bundle') {
+          vscode.postMessage({ type: 'importBundle' });
+        } else if (action === 'toggle-save-profile') {
+          ui.savingProfileOpen = !ui.savingProfileOpen;
+          render();
+        } else if (action === 'submit-save-profile') {
+          const pName = (ui.newProfileName || '').trim();
+          if (pName) {
+            vscode.postMessage({ type: 'saveProfile', profileName: pName });
+            ui.newProfileName = '';
+            ui.savingProfileOpen = false;
+          }
+        } else if (action === 'delete-profile') {
+          e.stopPropagation();
+          const pid = btn.getAttribute('data-profile');
+          if (pid) vscode.postMessage({ type: 'deleteProfile', profileId: pid });
+        } else if (action === 'apply-profile') {
+          const pid = btn.getAttribute('data-profile');
+          if (pid) vscode.postMessage({ type: 'applyProfile', profileId: pid });
+        } else if (action === 'pause-nudge-server') {
+          const srv = btn.getAttribute('data-server');
+          if (srv) vscode.postMessage({ type: 'toggleServerEnabled', serverName: srv, enabled: false });
+        } else if (action === 'dismiss-nudge') {
+          const srv = btn.getAttribute('data-server');
+          if (srv) vscode.postMessage({ type: 'dismissNudge', serverName: srv });
+        } else if (action === 'toggle-tool-sort') {
+          const srv = btn.getAttribute('data-server');
+          if (srv) {
+            ui.toolSort[srv] = (ui.toolSort[srv] || 'tokens') === 'tokens' ? 'alpha' : 'tokens';
+            render();
+          }
         } else if (action === 'close-wizard') {
           ui.wizardOpen = false;
           render();
@@ -1635,10 +1909,11 @@ export function buildDashboardWebviewHtml(nonce: string): string {
 
         const field = el.getAttribute('data-field');
         if (field) {
-          ui.form[field] = el.value;
-          if (field === 'command') {
-            // Live update binary warning only if needed without losing cursor: update state silently unless warning changed
+          if (field === 'newProfileName') {
+            ui.newProfileName = el.value;
+            return;
           }
+          ui.form[field] = el.value;
           return;
         }
 

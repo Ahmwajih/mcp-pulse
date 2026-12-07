@@ -1,20 +1,31 @@
 import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   checkStandardRuntimes,
   ClientTargetId,
   ConfigManager,
+  McpPulseLocalState,
   RawServerConfig,
   UnifiedMcpServer,
 } from './configManager';
 import { McpProber, recomputeProbeMetrics, ServerProbeResult } from './mcpProber';
 import { MCP_PRESETS } from './presets';
-import { buildDashboardWebviewHtml, DashboardWebviewPayload } from './webviewHtml';
+import {
+  buildDashboardWebviewHtml,
+  DashboardWebviewPayload,
+  IdleServerNudge,
+} from './webviewHtml';
 
 const VIEW_ID = 'mcp-pulse.dashboard';
 const CMD_PROBE_ALL = 'mcp-pulse.probeAll';
 const CMD_ADD_SERVER = 'mcp-pulse.addServer';
 const CMD_OPEN_DASHBOARD = 'mcp-pulse.openDashboard';
+const CMD_SWITCH_PROFILE = 'mcp-pulse.switchProfile';
+const CMD_EXPORT_BUNDLE = 'mcp-pulse.exportBundle';
+const CMD_IMPORT_BUNDLE = 'mcp-pulse.importBundle';
 
 interface WebviewInboundMessage {
   type:
@@ -22,6 +33,12 @@ interface WebviewInboundMessage {
     | 'probeAll'
     | 'probeServer'
     | 'toggleServerEnabled'
+    | 'saveProfile'
+    | 'deleteProfile'
+    | 'applyProfile'
+    | 'dismissNudge'
+    | 'exportBundle'
+    | 'importBundle'
     | 'saveServer'
     | 'syncClients'
     | 'updateToolsFilter'
@@ -29,6 +46,8 @@ interface WebviewInboundMessage {
   serverName?: string;
   previousName?: string;
   enabled?: boolean;
+  profileName?: string;
+  profileId?: string;
   clients?: ClientTargetId[];
   config?: RawServerConfig;
   enabledTools?: string[];
@@ -54,6 +73,7 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
   private readonly disposables: vscode.Disposable[] = [];
 
   private servers: UnifiedMcpServer[] = [];
+  private localState: McpPulseLocalState;
   private probeResults = new Map<string, ServerProbeResult>();
   private webviewView?: vscode.WebviewView;
   private isProbingAll = false;
@@ -63,6 +83,7 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
 
   constructor() {
     this.configManager = new ConfigManager(this.getWorkspaceRoot());
+    this.localState = this.configManager.loadLocalState();
 
     this.statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 95);
     this.statusBarItem.name = 'MCP Pulse';
@@ -150,6 +171,7 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
           rawTools: [],
           totalTokens: 0,
           activeTokens: 0,
+          top3SharePct: 0,
           activeToolCount: 0,
           totalToolCount: 0,
           probedAt: Date.now(),
@@ -191,6 +213,7 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
       rawTools: [],
       totalTokens: 0,
       activeTokens: 0,
+      top3SharePct: 0,
       activeToolCount: 0,
       totalToolCount: 0,
       probedAt: Date.now(),
@@ -390,6 +413,167 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
         }
         break;
       }
+
+      case 'saveProfile': {
+        if (!msg.profileName?.trim()) return;
+        try {
+          const prof = this.configManager.saveCurrentProfile(msg.profileName, this.servers);
+          this.localState = this.configManager.loadLocalState();
+          this.pushStateToWebview();
+          void vscode.window.setStatusBarMessage(
+            `MCP Pulse: Saved profile "${prof.name}" (${prof.enabledServers.length} active servers).`,
+            3500
+          );
+        } catch (err) {
+          void vscode.window.showErrorMessage(
+            `MCP Pulse profile error: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+        break;
+      }
+
+      case 'deleteProfile': {
+        if (!msg.profileId) return;
+        this.configManager.deleteProfile(msg.profileId);
+        this.localState = this.configManager.loadLocalState();
+        this.pushStateToWebview();
+        break;
+      }
+
+      case 'applyProfile': {
+        if (msg.profileId) {
+          await this.applyContextProfile(msg.profileId);
+        }
+        break;
+      }
+
+      case 'dismissNudge': {
+        if (msg.serverName) {
+          this.localState = this.configManager.dismissIdleNudge(msg.serverName);
+          this.pushStateToWebview();
+        }
+        break;
+      }
+
+      case 'exportBundle': {
+        await this.exportTeamBundleInteractive();
+        break;
+      }
+
+      case 'importBundle': {
+        await this.importTeamBundleInteractive();
+        break;
+      }
+    }
+  }
+
+  public async applyContextProfile(profileId: string): Promise<void> {
+    this.suppressWatcherUntil = Date.now() + 1000;
+    try {
+      const { enabledNames, pausedNames } = this.configManager.applyProfile(profileId);
+      this.reloadConfigsFromDisk();
+      this.updateStatusBar();
+      this.pushStateToWebview();
+
+      void vscode.window.setStatusBarMessage(
+        `MCP Pulse: Profile applied (${enabledNames.length} active, ${pausedNames.length} paused).`,
+        3500
+      );
+
+      // Probe newly enabled servers that have not been probed yet
+      const needsProbe = this.servers.filter(
+        (s) => !s.disabled && (!this.probeResults.has(s.name) || this.probeResults.get(s.name)?.status === 'disabled')
+      );
+      if (needsProbe.length > 0) {
+        await this.probeAllServers();
+      }
+    } catch (err) {
+      void vscode.window.showErrorMessage(
+        `MCP Pulse failed to apply profile: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  public async switchProfileQuickPick(): Promise<void> {
+    this.reloadConfigsFromDisk();
+    const items: Array<vscode.QuickPickItem & { profileId: string }> = [
+      {
+        label: '$(check-all) All Active',
+        description: `Enable all ${this.servers.length} configured MCP servers`,
+        profileId: '__all__',
+      },
+      {
+        label: '$(circle-slash) Minimal (0 MCP)',
+        description: 'Pause all MCP servers for 0 tok/turn overhead',
+        profileId: '__minimal__',
+      },
+      ...this.localState.profiles.map((p) => ({
+        label: `$(layers) ${p.name}`,
+        description: `${p.enabledServers.length} active server(s): ${p.enabledServers.join(', ') || 'none'}`,
+        profileId: p.id,
+      })),
+    ];
+
+    const picked = await vscode.window.showQuickPick(items, {
+      placeHolder: 'Select an MCP Context Profile to switch active servers in 1 click',
+    });
+    if (picked) {
+      await this.applyContextProfile(picked.profileId);
+    }
+  }
+
+  public async exportTeamBundleInteractive(): Promise<void> {
+    const bundle = this.configManager.exportSanitizedBundle(vscode.workspace.isTrusted);
+    const defaultDir = this.getWorkspaceRoot() || os.homedir();
+    const defaultUri = vscode.Uri.file(path.join(defaultDir, 'mcp-pulse.bundle.json'));
+
+    const saveUri = await vscode.window.showSaveDialog({
+      defaultUri,
+      filters: { 'MCP Pulse Bundle': ['json'] },
+      saveLabel: 'Export Sanitized Bundle',
+    });
+    if (!saveUri) return;
+
+    fs.writeFileSync(saveUri.fsPath, JSON.stringify(bundle, null, 2) + '\n', 'utf8');
+    void vscode.window.showInformationMessage(
+      `MCP Pulse: Exported ${bundle.servers.length} server(s) with secrets sanitized to \${ENV_VAR} placeholders.`
+    );
+  }
+
+  public async importTeamBundleInteractive(): Promise<void> {
+    const uris = await vscode.window.showOpenDialog({
+      canSelectMany: false,
+      filters: { 'MCP Pulse Bundle': ['json'] },
+      openLabel: 'Import MCP Bundle',
+    });
+    if (!uris || uris.length === 0) return;
+
+    try {
+      const rawText = fs.readFileSync(uris[0].fsPath, 'utf8');
+      const availableTargets = this.configManager
+        .getClientTargets()
+        .filter((t) => t.available && (t.exists || t.id === 'claude-global' || t.id === 'codex-global'))
+        .map((t) => t.id);
+      const targetClients: ClientTargetId[] =
+        availableTargets.length > 0 ? availableTargets : ['claude-global'];
+
+      this.suppressWatcherUntil = Date.now() + 1000;
+      const { importedServers, importedProfiles } = this.configManager.importSanitizedBundle(
+        rawText,
+        targetClients
+      );
+
+      this.reloadConfigsFromDisk();
+      this.updateStatusBar();
+      this.pushStateToWebview();
+      void vscode.window.showInformationMessage(
+        `MCP Pulse: Imported ${importedServers.length} server(s)${importedProfiles > 0 ? ` and ${importedProfiles} profile(s)` : ''}.`
+      );
+      await this.probeAllServers();
+    } catch (err) {
+      void vscode.window.showErrorMessage(
+        `MCP Pulse failed to import bundle: ${err instanceof Error ? err.message : String(err)}`
+      );
     }
   }
 
@@ -397,6 +581,7 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
     this.configManager.setWorkspaceRoot(this.getWorkspaceRoot());
     const includeWorkspace = vscode.workspace.isTrusted;
     this.servers = this.configManager.loadAllServers(includeWorkspace);
+    this.localState = this.configManager.syncEnabledTimestamps(this.servers);
 
     // Prune stale probe results and recompute token filters for existing probes
     const validNames = new Set(this.servers.map((s) => s.name));
@@ -413,6 +598,34 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
     }
   }
 
+  private computeIdleNudges(uiServers: DashboardWebviewPayload['servers']): IdleServerNudge[] {
+    const warnThreshold = this.getSchemaTokenWarning();
+    const idleDaysTarget = this.getIdleHeavyDays();
+    const now = Date.now();
+    const nudges: IdleServerNudge[] = [];
+
+    for (const srv of uiServers) {
+      if (srv.disabled) continue;
+      const probe = this.probeResults.get(srv.name);
+      if (!probe || probe.activeTokens < warnThreshold) continue;
+
+      const dismissedAt = this.localState.dismissedNudges[srv.name] || 0;
+      if (now - dismissedAt < 24 * 60 * 60 * 1000) {
+        continue;
+      }
+
+      if (srv.enabledDays >= idleDaysTarget) {
+        nudges.push({
+          serverName: srv.name,
+          activeTokens: probe.activeTokens,
+          enabledDays: srv.enabledDays,
+          reason: `Enabled for ${srv.enabledDays}d adding ${formatTokenCount(probe.activeTokens)} tok/turn. Pause until needed?`,
+        });
+      }
+    }
+    return nudges;
+  }
+
   private pushStateToWebview(): void {
     if (!this.webviewView || !this.webviewView.visible) {
       return;
@@ -423,13 +636,21 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
       probesObj[k] = v;
     }
 
+    const uiServers = this.servers.map((s) =>
+      this.configManager.toUiSafeServer(s, this.localState)
+    );
+
     const payload: DashboardWebviewPayload = {
-      servers: this.servers.map((s) => this.configManager.toUiSafeServer(s)),
+      servers: uiServers,
       probes: probesObj,
       presets: MCP_PRESETS,
       targets: this.configManager.getClientTargets(),
       runtimes: checkStandardRuntimes(),
+      profiles: this.localState.profiles,
+      activeProfileId: this.localState.activeProfileId,
+      idleNudges: this.computeIdleNudges(uiServers),
       schemaTokenWarning: this.getSchemaTokenWarning(),
+      contextWindowTokens: this.getContextWindowTokens(),
       probeTimeoutMs: this.getProbeTimeoutMs(),
       isProbingAll: this.isProbingAll,
       workspaceTrusted: vscode.workspace.isTrusted,
@@ -499,7 +720,11 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
     md.isTrusted = true;
     md.supportThemeIcons = true;
 
-    md.appendMarkdown(`### $(plug) MCP Pulse — ${okCount}/${activeTotal} Healthy • ${formatTokenCount(totalActiveTokens)} tok/turn\n\n`);
+    const ctxWin = this.getContextWindowTokens();
+    const ctxPct = ((totalActiveTokens / Math.max(8000, ctxWin)) * 100).toFixed(1);
+    md.appendMarkdown(
+      `### $(plug) MCP Pulse — ${okCount}/${activeTotal} Healthy • ${formatTokenCount(totalActiveTokens)} tok/turn (${ctxPct}% of ${formatTokenCount(ctxWin)})\n\n`
+    );
 
     if (this.servers.length === 0) {
       md.appendMarkdown(`_No local MCP servers detected in Codex, Claude Code, Gemini CLI, VS Code, or Cursor._\n\n`);
@@ -558,7 +783,7 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
     }
 
     md.appendMarkdown(
-      `\n---\n[$(sync) Re-Probe](command:${CMD_PROBE_ALL}) &nbsp;&nbsp;•&nbsp;&nbsp; [$(add) Add MCP Server](command:${CMD_ADD_SERVER}) &nbsp;&nbsp;•&nbsp;&nbsp; [$(settings-gear) Open Manager](command:${CMD_OPEN_DASHBOARD})\n`
+      `\n---\n[$(sync) Re-Probe](command:${CMD_PROBE_ALL}) &nbsp;&nbsp;•&nbsp;&nbsp; [$(layers) Switch Profile](command:${CMD_SWITCH_PROFILE}) &nbsp;&nbsp;•&nbsp;&nbsp; [$(add) Add MCP](command:${CMD_ADD_SERVER}) &nbsp;&nbsp;•&nbsp;&nbsp; [$(settings-gear) Manager](command:${CMD_OPEN_DASHBOARD})\n`
     );
 
     return md;
@@ -635,6 +860,18 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
       .get<number>('schemaTokenWarning', 4000);
   }
 
+  private getContextWindowTokens(): number {
+    return vscode.workspace
+      .getConfiguration('mcpPulse')
+      .get<number>('contextWindowTokens', 200000);
+  }
+
+  private getIdleHeavyDays(): number {
+    return vscode.workspace
+      .getConfiguration('mcpPulse')
+      .get<number>('idleHeavyDays', 3);
+  }
+
   public dispose(): void {
     if (this.reloadDebounceTimer) {
       clearTimeout(this.reloadDebounceTimer);
@@ -664,6 +901,15 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand(CMD_OPEN_DASHBOARD, async () => {
       await controller?.openDashboard(false);
+    }),
+    vscode.commands.registerCommand(CMD_SWITCH_PROFILE, async () => {
+      await controller?.switchProfileQuickPick();
+    }),
+    vscode.commands.registerCommand(CMD_EXPORT_BUNDLE, async () => {
+      await controller?.exportTeamBundleInteractive();
+    }),
+    vscode.commands.registerCommand(CMD_IMPORT_BUNDLE, async () => {
+      await controller?.importTeamBundleInteractive();
     })
   );
 

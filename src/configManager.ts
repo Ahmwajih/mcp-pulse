@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { McpTransportType } from './presets';
+import { MCP_PRESETS, McpServerPreset, McpTransportType } from './presets';
 
 export type ClientTargetId =
   | 'codex-global'
@@ -60,6 +60,47 @@ export interface MaskedEnvEntry {
   maskedPreview: string;
 }
 
+export interface ServerEnvHealth {
+  status: 'ok' | 'missing' | 'none';
+  configuredCount: number;
+  requiredCount: number;
+  missingKeys: string[];
+}
+
+export interface McpProfile {
+  id: string;
+  name: string;
+  enabledServers: string[];
+  enabledToolsByServer?: Record<string, string[]>;
+  createdAt: number;
+}
+
+export interface McpPulseLocalState {
+  activeProfileId: string | null;
+  profiles: McpProfile[];
+  enabledSince: Record<string, number>;
+  dismissedNudges: Record<string, number>;
+}
+
+export interface SanitizedServerBundleItem {
+  name: string;
+  transport: McpTransportType;
+  command?: string;
+  args?: string[];
+  url?: string;
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  enabledTools?: string[];
+  disabledTools?: string[];
+}
+
+export interface SanitizedConfigBundle {
+  schema: 'mcp-pulse-bundle/v1';
+  exportedAt: string;
+  servers: SanitizedServerBundleItem[];
+  profiles?: McpProfile[];
+}
+
 export interface UiSafeServer {
   name: string;
   transport: McpTransportType;
@@ -74,6 +115,8 @@ export interface UiSafeServer {
   clients: ClientTargetId[];
   clientPaths: Record<string, string>;
   binaryCheck?: PathBinaryCheck;
+  envHealth: ServerEnvHealth;
+  enabledDays: number;
 }
 
 export interface PathBinaryCheck {
@@ -893,7 +936,8 @@ export class ConfigManager {
     return Array.from(merged.values()).sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  public toUiSafeServer(server: UnifiedMcpServer): UiSafeServer {
+  public toUiSafeServer(server: UnifiedMcpServer, localState?: McpPulseLocalState): UiSafeServer {
+    const state = localState || this.loadLocalState();
     const maskRecord = (rec: Record<string, string>): MaskedEnvEntry[] =>
       Object.entries(rec).map(([key, val]) => {
         const secret = isSecretKeyOrValue(key, val);
@@ -904,6 +948,12 @@ export class ConfigManager {
           maskedPreview: secret ? formatMaskedPreview(val) : val,
         };
       });
+
+    const sinceTs = state.enabledSince[server.name];
+    const enabledDays =
+      !server.disabled && sinceTs
+        ? Math.max(0, Math.floor((Date.now() - sinceTs) / (24 * 60 * 60 * 1000)))
+        : 0;
 
     return {
       name: server.name,
@@ -922,7 +972,392 @@ export class ConfigManager {
         server.transport === 'stdio' && server.command
           ? checkBinaryOnPath(server.command)
           : undefined,
+      envHealth: this.computeServerEnvHealth(server),
+      enabledDays,
     };
+  }
+
+  public matchPresetForServer(server: UnifiedMcpServer): McpServerPreset | undefined {
+    const lowerName = server.name.toLowerCase();
+    const byId = MCP_PRESETS.find(
+      (p) => p.id.toLowerCase() === lowerName || p.serverKey.toLowerCase() === lowerName
+    );
+    if (byId) return byId;
+
+    const joinedArgs = (server.args || []).join(' ').toLowerCase();
+    for (const p of MCP_PRESETS) {
+      if (p.transport === 'http' && p.url && server.url && server.url.includes(new URL(p.url).hostname)) {
+        return p;
+      }
+      if (p.args && p.args.length > 0) {
+        const pkgArg = p.args.find((a) => !a.startsWith('-') && a !== '.');
+        if (pkgArg) {
+          const cleanPkg = pkgArg.replace(/@latest$/i, '').toLowerCase();
+          if (cleanPkg && joinedArgs.includes(cleanPkg)) {
+            return p;
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  public computeServerEnvHealth(server: UnifiedMcpServer): ServerEnvHealth {
+    const preset = this.matchPresetForServer(server);
+    const requiredSet = new Set<string>();
+    if (preset) {
+      for (const req of preset.requiredEnv) {
+        if (!req.optional) {
+          requiredSet.add(req.name);
+        }
+      }
+    }
+    for (const k of Object.keys(server.env || {})) {
+      if (k.trim()) {
+        requiredSet.add(k.trim());
+      }
+    }
+
+    if (requiredSet.size === 0) {
+      return { status: 'none', configuredCount: 0, requiredCount: 0, missingKeys: [] };
+    }
+
+    const missingKeys: string[] = [];
+    let configuredCount = 0;
+
+    const hasBearerHeader = Boolean(
+      server.headers?.Authorization || server.headers?.authorization
+    );
+
+    for (const key of requiredSet) {
+      const rawVal = (server.env?.[key] ?? '').trim();
+      const placeholderMatch = /^\$\{([A-Za-z0-9_]+)\}$/.exec(rawVal);
+      const effectiveVal = placeholderMatch
+        ? (process.env[placeholderMatch[1]] ?? '').trim()
+        : rawVal || (process.env[key] ?? '').trim();
+
+      if (effectiveVal) {
+        configuredCount++;
+      } else if (server.transport === 'http' && hasBearerHeader && /(api_key|token|auth)/i.test(key)) {
+        configuredCount++;
+      } else {
+        missingKeys.push(key);
+      }
+    }
+
+    return {
+      status: missingKeys.length > 0 ? 'missing' : 'ok',
+      configuredCount,
+      requiredCount: requiredSet.size,
+      missingKeys,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Context Profiles, Idle Tracking & Sanitized Team Bundles
+  // -------------------------------------------------------------------------
+
+  private getStateFilePath(): string {
+    return path.join(this.homeDir, '.mcp-pulse', 'state.json');
+  }
+
+  public loadLocalState(): McpPulseLocalState {
+    const statePath = this.getStateFilePath();
+    const fallback: McpPulseLocalState = {
+      activeProfileId: null,
+      profiles: [],
+      enabledSince: {},
+      dismissedNudges: {},
+    };
+    if (!fs.existsSync(statePath)) {
+      return fallback;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8')) as Partial<McpPulseLocalState>;
+      return {
+        activeProfileId: typeof parsed.activeProfileId === 'string' ? parsed.activeProfileId : null,
+        profiles: Array.isArray(parsed.profiles) ? parsed.profiles : [],
+        enabledSince:
+          parsed.enabledSince && typeof parsed.enabledSince === 'object' ? parsed.enabledSince : {},
+        dismissedNudges:
+          parsed.dismissedNudges && typeof parsed.dismissedNudges === 'object'
+            ? parsed.dismissedNudges
+            : {},
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  public saveLocalState(state: McpPulseLocalState): void {
+    const statePath = this.getStateFilePath();
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  }
+
+  public syncEnabledTimestamps(servers: UnifiedMcpServer[]): McpPulseLocalState {
+    const state = this.loadLocalState();
+    let changed = false;
+    const now = Date.now();
+    const currentNames = new Set(servers.map((s) => s.name));
+
+    for (const srv of servers) {
+      if (!srv.disabled) {
+        if (!state.enabledSince[srv.name]) {
+          state.enabledSince[srv.name] = now;
+          changed = true;
+        }
+      } else if (state.enabledSince[srv.name]) {
+        delete state.enabledSince[srv.name];
+        changed = true;
+      }
+    }
+
+    for (const key of Object.keys(state.enabledSince)) {
+      if (!currentNames.has(key)) {
+        delete state.enabledSince[key];
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.saveLocalState(state);
+    }
+    return state;
+  }
+
+  public dismissIdleNudge(serverName: string): McpPulseLocalState {
+    const state = this.loadLocalState();
+    state.dismissedNudges[serverName] = Date.now();
+    this.saveLocalState(state);
+    return state;
+  }
+
+  public saveCurrentProfile(profileName: string, servers: UnifiedMcpServer[]): McpProfile {
+    const cleanName = profileName.trim();
+    if (!cleanName) {
+      throw new Error('Profile name cannot be empty.');
+    }
+    const state = this.loadLocalState();
+    const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'profile';
+    const existingIdx = state.profiles.findIndex(
+      (p) => p.name.toLowerCase() === cleanName.toLowerCase() || p.id === slug
+    );
+
+    const enabledServers = servers.filter((s) => !s.disabled).map((s) => s.name);
+    const enabledToolsByServer: Record<string, string[]> = {};
+    for (const srv of servers) {
+      if (srv.enabledTools && srv.enabledTools.length > 0) {
+        enabledToolsByServer[srv.name] = [...srv.enabledTools];
+      }
+    }
+
+    const profile: McpProfile = {
+      id: existingIdx >= 0 ? state.profiles[existingIdx].id : `${slug}-${Date.now().toString(36).slice(-4)}`,
+      name: cleanName,
+      enabledServers,
+      enabledToolsByServer:
+        Object.keys(enabledToolsByServer).length > 0 ? enabledToolsByServer : undefined,
+      createdAt: Date.now(),
+    };
+
+    if (existingIdx >= 0) {
+      state.profiles[existingIdx] = profile;
+    } else {
+      state.profiles.push(profile);
+    }
+    state.activeProfileId = profile.id;
+    this.saveLocalState(state);
+    return profile;
+  }
+
+  public deleteProfile(profileId: string): void {
+    const state = this.loadLocalState();
+    state.profiles = state.profiles.filter((p) => p.id !== profileId);
+    if (state.activeProfileId === profileId) {
+      state.activeProfileId = null;
+    }
+    this.saveLocalState(state);
+  }
+
+  public applyProfile(profileId: string): { enabledNames: string[]; pausedNames: string[] } {
+    const servers = this.loadAllServers(true);
+    const state = this.loadLocalState();
+
+    let targetEnabledSet: Set<string>;
+    let toolsOverride: Record<string, string[]> | undefined;
+
+    if (profileId === '__all__') {
+      targetEnabledSet = new Set(servers.map((s) => s.name));
+    } else if (profileId === '__minimal__') {
+      targetEnabledSet = new Set();
+    } else {
+      const found = state.profiles.find((p) => p.id === profileId);
+      if (!found) {
+        throw new Error(`Profile "${profileId}" not found.`);
+      }
+      targetEnabledSet = new Set(found.enabledServers);
+      toolsOverride = found.enabledToolsByServer;
+    }
+
+    const enabledNames: string[] = [];
+    const pausedNames: string[] = [];
+
+    for (const srv of servers) {
+      const shouldEnable = targetEnabledSet.has(srv.name);
+      const nextDisabled = !shouldEnable;
+      const nextTools =
+        toolsOverride && toolsOverride[srv.name] ? toolsOverride[srv.name] : srv.enabledTools;
+
+      if (srv.disabled !== nextDisabled || nextTools !== srv.enabledTools) {
+        this.saveServer(
+          {
+            name: srv.name,
+            transport: srv.transport,
+            command: srv.command,
+            args: srv.args,
+            url: srv.url,
+            env: srv.env,
+            headers: srv.headers,
+            enabledTools: nextTools,
+            disabledTools: srv.disabledTools,
+            disabled: nextDisabled,
+          },
+          srv.clients
+        );
+      }
+
+      if (shouldEnable) enabledNames.push(srv.name);
+      else pausedNames.push(srv.name);
+    }
+
+    state.activeProfileId = profileId;
+    this.saveLocalState(state);
+    return { enabledNames, pausedNames };
+  }
+
+  public exportSanitizedBundle(includeWorkspace: boolean = true): SanitizedConfigBundle {
+    const servers = this.loadAllServers(includeWorkspace);
+    const state = this.loadLocalState();
+
+    const sanitizedServers: SanitizedServerBundleItem[] = servers.map((srv) => {
+      const cleanEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(srv.env || {})) {
+        cleanEnv[k] = isSecretKeyOrValue(k, v) ? `\${${k}}` : v;
+      }
+
+      const cleanHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(srv.headers || {})) {
+        const envPlaceholder = k.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+        cleanHeaders[k] = isSecretKeyOrValue(k, v) ? `\${${envPlaceholder}}` : v;
+      }
+
+      const item: SanitizedServerBundleItem = {
+        name: srv.name,
+        transport: srv.transport,
+      };
+      if (srv.transport === 'stdio') {
+        item.command = srv.command;
+        if (srv.args.length > 0) item.args = [...srv.args];
+      } else if (srv.url) {
+        item.url = srv.url;
+      }
+      if (Object.keys(cleanEnv).length > 0) item.env = cleanEnv;
+      if (Object.keys(cleanHeaders).length > 0) item.headers = cleanHeaders;
+      if (srv.enabledTools && srv.enabledTools.length > 0) item.enabledTools = [...srv.enabledTools];
+      if (srv.disabledTools && srv.disabledTools.length > 0) item.disabledTools = [...srv.disabledTools];
+      return item;
+    });
+
+    return {
+      schema: 'mcp-pulse-bundle/v1',
+      exportedAt: new Date().toISOString(),
+      servers: sanitizedServers,
+      profiles: state.profiles.length > 0 ? state.profiles : undefined,
+    };
+  }
+
+  public importSanitizedBundle(
+    jsonText: string,
+    targetClients: ClientTargetId[]
+  ): { importedServers: string[]; importedProfiles: number } {
+    const parsed = JSON.parse(jsonText) as Partial<SanitizedConfigBundle>;
+    if (!parsed || !Array.isArray(parsed.servers)) {
+      throw new Error('Invalid MCP Pulse bundle: expected a "servers" array.');
+    }
+
+    const existingMap = new Map(this.loadAllServers(true).map((s) => [s.name, s]));
+    const importedServers: string[] = [];
+
+    for (const item of parsed.servers) {
+      if (!item || typeof item.name !== 'string' || !item.name.trim()) continue;
+      const existing = existingMap.get(item.name.trim());
+
+      const mergedEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(item.env || {})) {
+        const isPlaceholder = typeof v === 'string' && /^\$\{[A-Za-z0-9_]+\}$/.test(v.trim());
+        if (isPlaceholder) {
+          // Preserve real secret on disk if user already configured it locally; else leave empty so envHealth flags Missing KEY
+          mergedEnv[k] = existing?.env?.[k] || '';
+        } else {
+          mergedEnv[k] = String(v ?? '');
+        }
+      }
+
+      const mergedHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(item.headers || {})) {
+        const isPlaceholder = typeof v === 'string' && /^\$\{[A-Za-z0-9_]+\}$/.test(v.trim());
+        if (isPlaceholder) {
+          if (existing?.headers?.[k]) {
+            mergedHeaders[k] = existing.headers[k];
+          }
+        } else {
+          mergedHeaders[k] = String(v ?? '');
+        }
+      }
+
+      const clientsToWrite =
+        existing && existing.clients.length > 0
+          ? Array.from(new Set([...existing.clients, ...targetClients]))
+          : targetClients;
+
+      this.saveServer(
+        {
+          name: item.name.trim(),
+          transport: item.transport === 'http' ? 'http' : 'stdio',
+          command: item.command,
+          args: Array.isArray(item.args) ? item.args.map(String) : [],
+          url: item.url,
+          env: mergedEnv,
+          headers: mergedHeaders,
+          enabledTools: Array.isArray(item.enabledTools) ? item.enabledTools.map(String) : undefined,
+          disabledTools: Array.isArray(item.disabledTools) ? item.disabledTools.map(String) : undefined,
+          disabled: existing ? existing.disabled : false,
+        },
+        clientsToWrite
+      );
+      importedServers.push(item.name.trim());
+    }
+
+    let importedProfiles = 0;
+    if (Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
+      const state = this.loadLocalState();
+      for (const incomingProf of parsed.profiles) {
+        if (!incomingProf || !incomingProf.name || !Array.isArray(incomingProf.enabledServers)) continue;
+        const idx = state.profiles.findIndex(
+          (p) => p.name.toLowerCase() === incomingProf.name.toLowerCase()
+        );
+        if (idx >= 0) {
+          state.profiles[idx] = incomingProf;
+        } else {
+          state.profiles.push(incomingProf);
+        }
+        importedProfiles++;
+      }
+      this.saveLocalState(state);
+    }
+
+    return { importedServers, importedProfiles };
   }
 
   public saveServer(
