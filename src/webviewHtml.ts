@@ -583,6 +583,63 @@ export function buildDashboardWebviewHtml(nonce: string): string {
       gap: 8px;
     }
 
+    .switch-toggle {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      margin-top: 2px;
+    }
+
+    .switch-toggle input {
+      position: absolute;
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .switch-track {
+      width: 34px;
+      height: 19px;
+      border-radius: var(--radius-full);
+      background: var(--color-neutral);
+      border: 1px solid var(--color-border-emphasized);
+      position: relative;
+      transition: background var(--motion-fast), border-color var(--motion-fast);
+    }
+
+    .switch-track::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 13px;
+      height: 13px;
+      border-radius: var(--radius-full);
+      background: var(--color-text-secondary);
+      transition: transform var(--motion-fast), background var(--motion-fast);
+    }
+
+    .switch-toggle input:checked + .switch-track {
+      background: var(--color-success);
+      border-color: var(--color-success);
+    }
+
+    .switch-toggle input:checked + .switch-track::after {
+      transform: translateX(15px);
+      background: #ffffff;
+    }
+
+    .switch-toggle input:focus-visible + .switch-track {
+      outline: 2px solid var(--vscode-focusBorder, var(--color-info));
+      outline-offset: 2px;
+    }
+
+    .server-card.is-disabled {
+      opacity: 0.72;
+    }
+
     .server-title-row {
       display: flex;
       align-items: center;
@@ -1222,7 +1279,7 @@ export function buildDashboardWebviewHtml(nonce: string): string {
         \`;
 
         return \`
-          <article class="server-card">
+          <article class="server-card \${srv.disabled ? 'is-disabled' : ''}">
             <div class="card-top">
               <div class="server-title-row">
                 <span class="status-dot \${esc(status)}"></span>
@@ -1231,6 +1288,10 @@ export function buildDashboardWebviewHtml(nonce: string): string {
                 <span class="badge \${statusBadgeClass}">\${esc(statusBadgeLabel)}</span>
                 \${highTokenWarn ? \`<span class="badge badge-warn" title="Exceeds schemaTokenWarning (\${appState.schemaTokenWarning} tok)">High Context</span>\` : ''}
               </div>
+              <label class="switch-toggle" title="\${srv.disabled ? 'Enable ' + esc(srv.name) : 'Disable ' + esc(srv.name) + ' to save tokens'}">
+                <input type="checkbox" data-action="toggle-server-enabled" data-server="\${esc(srv.name)}" \${srv.disabled ? '' : 'checked'} />
+                <span class="switch-track"></span>
+              </label>
             </div>
 
             <div class="cmd-preview" title="\${esc(cmdLine)}">\${esc(cmdLine)}</div>
@@ -1515,7 +1576,16 @@ export function buildDashboardWebviewHtml(nonce: string): string {
         if (!el || !el.getAttribute) return;
         const action = el.getAttribute('data-action');
 
-        if (action === 'toggle-readonly-preset') {
+        if (action === 'toggle-server-enabled') {
+          const srvName = el.getAttribute('data-server');
+          if (srvName) {
+            vscode.postMessage({
+              type: 'toggleServerEnabled',
+              serverName: srvName,
+              enabled: Boolean(el.checked)
+            });
+          }
+        } else if (action === 'toggle-readonly-preset') {
           ui.applyReadOnlyPreset = Boolean(el.checked);
         } else if (action === 'toggle-wizard-client') {
           const cid = el.getAttribute('data-client');

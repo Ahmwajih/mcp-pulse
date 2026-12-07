@@ -21,12 +21,14 @@ interface WebviewInboundMessage {
     | 'ready'
     | 'probeAll'
     | 'probeServer'
+    | 'toggleServerEnabled'
     | 'saveServer'
     | 'syncClients'
     | 'updateToolsFilter'
     | 'deleteServer';
   serverName?: string;
   previousName?: string;
+  enabled?: boolean;
   clients?: ClientTargetId[];
   config?: RawServerConfig;
   enabledTools?: string[];
@@ -223,6 +225,46 @@ class McpPulseController implements vscode.WebviewViewProvider, vscode.Disposabl
       case 'probeServer': {
         if (msg.serverName) {
           await this.probeSingleServer(msg.serverName);
+        }
+        break;
+      }
+
+      case 'toggleServerEnabled': {
+        if (!msg.serverName || typeof msg.enabled !== 'boolean') {
+          return;
+        }
+        const existing = this.servers.find((s) => s.name === msg.serverName);
+        if (!existing) {
+          return;
+        }
+        this.suppressWatcherUntil = Date.now() + 800;
+        try {
+          this.configManager.saveServer(
+            {
+              name: existing.name,
+              transport: existing.transport,
+              command: existing.command,
+              args: existing.args,
+              url: existing.url,
+              env: existing.env,
+              headers: existing.headers,
+              enabledTools: existing.enabledTools,
+              disabledTools: existing.disabledTools,
+              disabled: !msg.enabled,
+            },
+            existing.clients
+          );
+          this.reloadConfigsFromDisk();
+          this.updateStatusBar();
+          this.pushStateToWebview();
+
+          if (msg.enabled) {
+            await this.probeSingleServer(existing.name);
+          }
+        } catch (err) {
+          void vscode.window.showErrorMessage(
+            `MCP Pulse failed to toggle server: ${err instanceof Error ? err.message : String(err)}`
+          );
         }
         break;
       }
